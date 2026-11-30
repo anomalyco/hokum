@@ -60,6 +60,7 @@ pub struct Note {
     pub icon: Option<Image>,
     pub image: Option<Image>,
     pub deadline: Option<Instant>,
+    pub arrived_at: Instant,
     /// Time left while timers are paused.
     pub left: Option<Duration>,
     /// Hokum's own feedback (the volume card): shown through Do not disturb.
@@ -100,6 +101,7 @@ impl Note {
             icon: None,
             image: None,
             deadline: None,
+            arrived_at: Instant::now(),
             left: None,
             hud: false,
             sound: crate::chime::Hint::None,

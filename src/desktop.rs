@@ -3,6 +3,7 @@
 //! themselves and never let `--replace` take the name (GNOME Shell, Plasma, quickshell).
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
@@ -60,7 +61,54 @@ pub fn no_layer_shell() -> String {
     )
 }
 
-struct Probe;
+#[derive(Default)]
+struct Probe {
+    outputs: Vec<(String, u32)>,
+}
+
+impl Dispatch<WlOutput, u32> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        global: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            state.outputs.push((name, *global));
+        }
+    }
+}
+
+/// Read the compositor's connector names and their registry IDs.
+pub fn outputs() -> Vec<(String, u32)> {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return Vec::new();
+    };
+    let Ok((globals, mut queue)) = registry_queue_init::<Probe>(&conn) else {
+        return Vec::new();
+    };
+    let qh = queue.handle();
+    let outputs = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|g| g.interface == "wl_output" && g.version >= 4)
+            .map(|g| {
+                globals
+                    .registry()
+                    .bind::<WlOutput, _, _>(g.name, 4, &qh, g.name)
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut probe = Probe::default();
+    if queue.roundtrip(&mut probe).is_err() {
+        return Vec::new();
+    }
+    for output in outputs {
+        output.release();
+    }
+    probe.outputs
+}
 
 impl Dispatch<WlRegistry, GlobalListContents> for Probe {
     fn event(

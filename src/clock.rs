@@ -281,7 +281,7 @@ fn read(desktop: Desktop, portal: Option<&zbus::blocking::Proxy<'_>>) -> Option<
 pub fn follow(overlay: OverlayHandle<crate::cards::Ui>, window: AppHandle<crate::settings::Ui>) {
     let (done, wait) = std::sync::mpsc::channel();
     let redraw = move || {
-        overlay.update(|_, _| {});
+        overlay.update(|ui, _| ui.refresh_outputs());
         window.update(|_, _| {});
     };
     std::thread::spawn(move || {
