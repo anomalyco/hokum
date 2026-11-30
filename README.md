@@ -174,6 +174,17 @@ answering them.
 Hokum keeps `config.kdl`, your `themes/` and `script.rhai` in `~/.config/hokum/`, and notices
 when any of them change.
 
+Scripts that know which screen changed can send the `x-hokum-output` string hint with its
+Wayland connector name. For example, a brightness card for `eDP-1`:
+
+```sh
+notify-send -t 1400 -h string:x-hokum-output:eDP-1 \
+  -h string:x-dunst-stack-tag:brightness -h int:value:65 'Brightness'
+```
+
+Hokum uses the usual notification stack if the output is unavailable. Restart Hokum after
+connecting a new display so it can discover the connector.
+
 ## Updates
 
 Hokum never updates itself without a click. A minute after it starts, and then hourly (every 30

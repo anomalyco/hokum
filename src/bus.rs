@@ -6,10 +6,10 @@
 //! come back on a channel and go out as signals from a thread of their own.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rune::{AppHandle, OverlayHandle};
 use zbus::blocking::Connection;
@@ -28,9 +28,23 @@ const SETTINGS_IFACE: &str = "app.hokum.Settings";
 const DAEMON_PATH: &str = "/app/hokum/Daemon";
 const DAEMON_IFACE: &str = "app.hokum.Daemon";
 
+type OutputOverlays = HashMap<String, OverlayHandle<Ui>>;
+type Routes = Arc<Mutex<HashMap<u32, Option<String>>>>;
+
 struct Server {
     ui: OverlayHandle<Ui>,
+    outputs: Arc<OutputOverlays>,
+    routes: Routes,
     next: AtomicU32,
+}
+
+/// A replacement keeps its original stack even when the sender omits the output hint.
+fn record_route(
+    routes: &mut HashMap<u32, Option<String>>,
+    id: u32,
+    output: Option<String>,
+) -> Option<&str> {
+    routes.entry(id).or_insert(output).as_deref()
 }
 
 fn hint<T: TryFrom<OwnedValue>>(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<T> {
@@ -475,6 +489,7 @@ impl Server {
             },
             None => None,
         };
+        let requested_output = hint::<String>(&hints, "x-hokum-output");
         let request = Request {
             id,
             bus_pid,
@@ -503,13 +518,24 @@ impl Server {
         if spawned.is_ok()
             && let Ok(Some(n)) = rx.recv().await
         {
-            self.ui.update(move |s, _| s.upsert(n));
+            let mut routes = self.routes.lock().unwrap();
+            let requested_output = requested_output.filter(|name| self.outputs.contains_key(name));
+            let output = record_route(&mut routes, id, requested_output);
+            let overlay = output.and_then(|name| self.outputs.get(name));
+            overlay.unwrap_or(&self.ui).update(move |s, _| s.upsert(n));
         }
         id
     }
 
     fn close_notification(&self, id: u32) {
-        self.ui.update(move |s, _| s.close(id, Reason::Closed));
+        let routes = self.routes.lock().unwrap();
+        let overlay = routes
+            .get(&id)
+            .and_then(Option::as_ref)
+            .and_then(|name| self.outputs.get(name));
+        overlay
+            .unwrap_or(&self.ui)
+            .update(move |s, _| s.close(id, Reason::Closed));
     }
 
     fn get_server_information(&self) -> (&'static str, &'static str, &'static str, &'static str) {
@@ -519,22 +545,39 @@ impl Server {
 
 struct Control {
     ui: OverlayHandle<Ui>,
+    outputs: Arc<OutputOverlays>,
     settings: AppHandle<crate::settings::Ui>,
     dnd: Arc<AtomicBool>,
 }
 
 impl Control {
-    /// Runs `f` on the overlay's state and waits for its answer.
+    fn overlays(&self) -> impl Iterator<Item = &OverlayHandle<Ui>> {
+        std::iter::once(&self.ui).chain(self.outputs.values())
+    }
+
+    /// Runs `f` on an overlay's state and waits for its answer.
     fn ask<T: Send + 'static>(
-        &self,
+        overlay: &OverlayHandle<Ui>,
         f: impl FnOnce(&mut Ui) -> T + Send + 'static,
     ) -> zbus::fdo::Result<T> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.ui.update(move |s, _| {
+        overlay.update(move |s, _| {
             let _ = tx.send(f(s));
         });
         rx.recv_timeout(Duration::from_secs(3))
             .map_err(|_| zbus::fdo::Error::Failed("Hokum's overlay didn't answer".into()))
+    }
+
+    fn newest_overlay(&self) -> zbus::fdo::Result<Option<&OverlayHandle<Ui>>> {
+        let mut newest: Option<(Instant, &OverlayHandle<Ui>)> = None;
+        for overlay in self.overlays() {
+            if let Some(at) = Self::ask(overlay, |ui| ui.newest_arrival())?
+                && newest.as_ref().is_none_or(|(latest, _)| at > *latest)
+            {
+                newest = Some((at, overlay));
+            }
+        }
+        Ok(newest.map(|(_, overlay)| overlay))
     }
 }
 
@@ -548,13 +591,29 @@ impl Control {
 
     /// Close the newest card, or every card with `all`. Returns how many closed.
     fn dismiss(&self, all: bool) -> zbus::fdo::Result<u32> {
-        self.ask(move |s| s.dismiss_newest(all))
+        if all {
+            let mut count = 0;
+            for overlay in self.overlays() {
+                count += Self::ask(overlay, |s| s.dismiss_newest(true))?;
+            }
+            return Ok(count);
+        }
+        match self.newest_overlay()? {
+            Some(overlay) => Self::ask(overlay, |s| s.dismiss_newest(false)),
+            None => Ok(0),
+        }
     }
 
     /// Do what clicking the newest card does: its default action (and Omarchy's
     /// `omarchy-exec-argv` command), or dismiss it without one. False when there's no card.
     fn invoke(&self, token: String) -> zbus::fdo::Result<bool> {
-        self.ask(move |s| s.activate_newest(Some(token).filter(|t| !t.is_empty())))
+        match self.newest_overlay()? {
+            Some(overlay) => {
+                let token = Some(token).filter(|t| !t.is_empty());
+                Self::ask(overlay, move |s| s.activate_newest(token))
+            }
+            None => Ok(false),
+        }
     }
 
     /// Turn Do not disturb on or off. Saved to config.kdl exactly as the settings window's
@@ -632,7 +691,7 @@ fn follow_color_scheme(conn: &Connection, ui: OverlayHandle<Ui>) {
         }
     }
     let apply =
-        |ui: &OverlayHandle<Ui>, scheme: u32| ui.update(move |s, _| s.system_dark = scheme != 2);
+        |ui: &OverlayHandle<Ui>, scheme: u32| ui.update(move |s, _| s.set_system_dark(scheme != 2));
     if let Ok(v) =
         proxy.call::<_, _, OwnedValue>("ReadOne", &("org.freedesktop.appearance", "color-scheme"))
         && let Some(sc) = scheme(&v)
@@ -761,14 +820,18 @@ pub fn tell(body: &str) {
 /// (to a newer Hokum) quits this one.
 pub fn serve(
     overlay: OverlayHandle<Ui>,
+    outputs: OutputOverlays,
     settings: AppHandle<crate::settings::Ui>,
     out: Receiver<Out>,
     replace: bool,
     dnd: bool,
 ) -> zbus::Result<(Connection, Daemon)> {
     let dnd = Arc::new(AtomicBool::new(dnd));
+    let outputs = Arc::new(outputs);
+    let routes = Routes::default();
     let control = Control {
         ui: overlay.clone(),
+        outputs: outputs.clone(),
         settings: settings.clone(),
         dnd: dnd.clone(),
     };
@@ -777,6 +840,8 @@ pub fn serve(
             PATH,
             Server {
                 ui: overlay.clone(),
+                outputs,
+                routes: routes.clone(),
                 next: AtomicU32::new(1),
             },
         )?
@@ -809,13 +874,16 @@ pub fn serve(
     std::thread::spawn(move || {
         for out in out {
             let _ = match out {
-                Out::Closed(id, reason) => emit.emit_signal(
-                    None::<&str>,
-                    PATH,
-                    NAME,
-                    "NotificationClosed",
-                    &(id, reason as u32),
-                ),
+                Out::Closed(id, reason) => {
+                    routes.lock().unwrap().remove(&id);
+                    emit.emit_signal(
+                        None::<&str>,
+                        PATH,
+                        NAME,
+                        "NotificationClosed",
+                        &(id, reason as u32),
+                    )
+                }
                 Out::Action(id, key, token) => {
                     // Spec 1.2: the token first, so the app can raise its window on Wayland.
                     if let Some(token) = token {
@@ -995,6 +1063,33 @@ impl<T: serde::Serialize + zbus::zvariant::DynamicType> Body for T {
 #[cfg(test)]
 mod tests {
     use super::{exec_argv, glyph, identify, omarchy_actions, split_actions, web_site};
+
+    #[test]
+    fn notification_replacements_stay_on_their_original_output() {
+        use super::{HashMap, record_route};
+
+        let mut routes = HashMap::new();
+        assert_eq!(
+            record_route(&mut routes, 1, Some("eDP-1".into())),
+            Some("eDP-1")
+        );
+        assert_eq!(
+            record_route(&mut routes, 2, Some("DP-1".into())),
+            Some("DP-1")
+        );
+        assert_eq!(record_route(&mut routes, 1, None), Some("eDP-1"));
+        assert_eq!(
+            record_route(&mut routes, 2, Some("eDP-1".into())),
+            Some("DP-1")
+        );
+        assert_eq!(record_route(&mut routes, 3, None), None);
+        assert_eq!(record_route(&mut routes, 3, Some("DP-1".into())), None);
+        routes.remove(&1);
+        assert_eq!(
+            record_route(&mut routes, 1, Some("DP-1".into())),
+            Some("DP-1")
+        );
+    }
 
     #[test]
     fn browsers_put_the_site_first() {

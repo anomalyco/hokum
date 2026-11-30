@@ -197,11 +197,25 @@ fn run(open: bool, replace: bool, section: Option<settings::Section>) {
     if !open {
         app = app.windowless();
     }
+    let window = app.handle();
+    let output_overlays: std::collections::HashMap<_, _> = desktop::outputs()
+        .into_iter()
+        .map(|(name, id)| {
+            let (tx, rx) = mpsc::channel();
+            let mut cards = cards::Ui::new(config.clone(), out_tx.clone(), tx);
+            cards.reports_dnd = false;
+            let display = rune::DisplayTarget::Native(rune::NativeDisplayId::Wayland(id));
+            let handle = app.overlay(cards::overlay(&config, display), cards);
+            cards::timers(rx, handle.clone());
+            let own = handle.clone();
+            handle.update(move |ui, _| ui.handle = Some(own));
+            (name, handle)
+        })
+        .collect();
     let overlay = app.overlay(
-        cards::overlay(&config),
+        cards::overlay(&config, rune::DisplayTarget::default()),
         cards::Ui::new(config.clone(), out_tx, timer_tx),
     );
-    let window = app.handle();
     let panel = app.overlay(panel::overlay(), panel::state(window.clone()));
     let wiring = modules::Wiring::new(window.clone(), panel, overlay.clone());
     cards::timers(timer_rx, overlay.clone());
@@ -210,10 +224,16 @@ fn run(open: bool, replace: bool, section: Option<settings::Section>) {
     clock::follow(overlay.clone(), window.clone());
     {
         let (own, window) = (overlay.clone(), window.clone());
+        let outputs: Vec<_> = output_overlays.values().cloned().collect();
         overlay.update(move |c, _| {
             c.handle = Some(own);
             c.window = Some(window);
             c.chime = crate::chime::start();
+            for output in &outputs {
+                let chime = c.chime.clone();
+                output.update(move |ui, _| ui.chime = chime);
+            }
+            c.output_overlays = outputs;
         });
     }
     if welcome {
@@ -225,7 +245,14 @@ fn run(open: bool, replace: bool, section: Option<settings::Section>) {
     }
     update::spawn(overlay.clone());
     let dnd = config.loaded.behaviour.do_not_disturb;
-    let (bus, daemon) = match bus::serve(overlay.clone(), window.clone(), out_rx, replace, dnd) {
+    let (bus, daemon) = match bus::serve(
+        overlay.clone(),
+        output_overlays,
+        window.clone(),
+        out_rx,
+        replace,
+        dnd,
+    ) {
         Ok(served) => served,
         Err(e) => {
             eprintln!("hokum: no session bus: {e}");

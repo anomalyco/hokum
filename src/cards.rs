@@ -67,6 +67,9 @@ pub struct Ui {
     overlay_h: f32,
     /// Plays notification sounds; None when headless.
     pub chime: Option<Sender<crate::chime::Pick>>,
+    /// The main stack propagates live settings to the stacks pinned to outputs.
+    pub output_overlays: Vec<OverlayHandle<Ui>>,
+    pub reports_dnd: bool,
 }
 
 impl Ui {
@@ -86,6 +89,8 @@ impl Ui {
             shown: false,
             hide_at: None,
             chime: None,
+            output_overlays: Vec::new(),
+            reports_dnd: true,
             heights: HashMap::new(),
             overlay_h: HEIGHT,
         };
@@ -96,6 +101,10 @@ impl Ui {
     /// The config, its theme and the script from files (at startup, and whenever they change).
     /// A config with problems keeps the last good look.
     pub fn configure(&mut self, config: Config) {
+        for overlay in &self.output_overlays {
+            let config = config.clone();
+            overlay.update(move |ui, _| ui.configure(config));
+        }
         if !config.loaded.ok() {
             for p in &config.loaded.problems {
                 eprintln!("hokum: config.kdl: {p}");
@@ -122,6 +131,23 @@ impl Ui {
         self.apply(behaviour);
     }
 
+    pub fn set_system_dark(&mut self, dark: bool) {
+        self.system_dark = dark;
+        for overlay in &self.output_overlays {
+            overlay.update(move |ui, _| ui.system_dark = dark);
+        }
+    }
+
+    pub fn refresh_outputs(&self) {
+        for overlay in &self.output_overlays {
+            overlay.update(|_, _| {});
+        }
+    }
+
+    pub fn newest_arrival(&self) -> Option<Instant> {
+        self.notes.first().map(|note| note.arrived_at)
+    }
+
     pub fn dark(&self) -> bool {
         match self.settings.appearance {
             Appearance::System => self.system_dark,
@@ -142,7 +168,7 @@ impl Ui {
         if !settings.pause_on_hover {
             self.hover(false);
         }
-        if settings.do_not_disturb != self.settings.do_not_disturb {
+        if self.reports_dnd && settings.do_not_disturb != self.settings.do_not_disturb {
             let _ = self.out.send(Out::Dnd(settings.do_not_disturb));
         }
         self.settings = settings;
@@ -209,6 +235,7 @@ impl Ui {
         if let Some(i) = replaces {
             let old = self.notes[i].id;
             n.slot = self.notes[i].slot;
+            n.arrived_at = self.notes[i].arrived_at;
             if old != n.id {
                 let _ = self.out.send(Out::Closed(old, Reason::Closed));
             }
@@ -218,6 +245,7 @@ impl Ui {
             if self.notes.iter().any(|o| o.slot == n.slot) {
                 n.slot = u32::MAX - n.id;
             }
+            n.arrived_at = Instant::now();
             self.notes.insert(0, n);
         }
         if !self.shown
@@ -644,7 +672,7 @@ pub fn view(s: &Ui, _: &mut Cx<Ui>) -> El {
     ))
 }
 
-pub fn overlay(config: &Config) -> rune::ConfiguredOverlay<Ui> {
+pub fn overlay(config: &Config, display: rune::DisplayTarget) -> rune::ConfiguredOverlay<Ui> {
     OverlaySpec::new(
         "hokum",
         size(&config.loaded.theme, true, config.loaded.behaviour.position),
@@ -653,6 +681,7 @@ pub fn overlay(config: &Config) -> rune::ConfiguredOverlay<Ui> {
     .options(OverlayOptions {
         placement: Some(placement(&config.loaded.behaviour)),
         input: OverlayInput::Regions,
+        display,
         ..OverlayOptions::default()
     })
     .setup(|ui, waker| ui.cache = Some(rune::ImageCache::new(waker)))
