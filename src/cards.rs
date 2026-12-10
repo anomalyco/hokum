@@ -42,6 +42,22 @@ pub enum Out {
     Dnd(bool),
 }
 
+/// The CLI can supply a token. A click asks for one on its layer surface, without blocking
+/// the UI while the compositor replies.
+pub enum Activation {
+    Token(Option<String>),
+    Click(OverlayHandle<Ui>),
+}
+
+impl Activation {
+    pub fn resolve(self, action: impl FnOnce(Option<String>) + Send + 'static) {
+        match self {
+            Self::Token(token) => action(token),
+            Self::Click(handle) => handle.activation_token(action),
+        }
+    }
+}
+
 pub struct Ui {
     /// Newest first.
     notes: Vec<Note>,
@@ -60,6 +76,7 @@ pub struct Ui {
     /// The settings window, which Hokum's own cards open; None when headless.
     pub window: Option<AppHandle<crate::settings::Ui>>,
     shown: bool,
+    waiting_for_hide: bool,
     hide_at: Option<Instant>,
     /// Each card's height as last laid out, to show only the cards that fit.
     heights: HashMap<u32, f32>,
@@ -84,6 +101,7 @@ impl Ui {
             handle: None,
             window: None,
             shown: false,
+            waiting_for_hide: false,
             hide_at: None,
             chime: None,
             heights: HashMap::new(),
@@ -220,13 +238,37 @@ impl Ui {
             }
             self.notes.insert(0, n);
         }
-        if !self.shown
+        if !self.shown {
+            self.show_pending();
+        }
+        self.reschedule();
+    }
+
+    pub fn show_pending(&mut self) {
+        if !self.notes.is_empty()
             && let Some(h) = &self.handle
+            && !rune::displays().is_empty()
         {
             h.show();
             self.shown = true;
         }
-        self.reschedule();
+    }
+
+    /// The display event and the closing layer surface can arrive in either order. If a
+    /// different output was unplugged, leave the live surface where the compositor put it.
+    pub fn output_removed(&mut self) {
+        if self.shown
+            && !self.waiting_for_hide
+            && let Some(h) = &self.handle
+        {
+            self.waiting_for_hide = true;
+            h.after_hidden(|ui, _| {
+                ui.waiting_for_hide = false;
+                ui.shown = false;
+                ui.hover(false);
+                ui.show_pending();
+            });
+        }
     }
 
     pub fn showing(&self, id: u32) -> bool {
@@ -234,18 +276,25 @@ impl Ui {
     }
 
     pub fn close(&mut self, id: u32, reason: Reason) {
+        if self.remove(id) {
+            if id == crate::update::ID {
+                crate::update::closed(reason);
+            }
+            let _ = self.out.send(Out::Closed(id, reason));
+        }
+    }
+
+    fn remove(&mut self, id: u32) -> bool {
         let before = self.notes.len();
         self.notes.retain(|n| n.id != id);
         if self.heights.remove(&id).is_some() {
             self.fit_overlay();
         }
-        if self.notes.len() != before {
-            if id == crate::update::ID {
-                crate::update::closed(reason);
-            }
-            let _ = self.out.send(Out::Closed(id, reason));
-            self.reschedule();
+        if self.notes.len() == before {
+            return false;
         }
+        self.reschedule();
+        true
     }
 
     /// Grows the overlay to hold a card taller than it (very large text, many buttons), and
@@ -297,11 +346,11 @@ impl Ui {
         let Some(id) = self.notes.first().map(|n| n.id) else {
             return false;
         };
-        self.activate_with(id, token);
+        self.activate_with(id, Activation::Token(token));
         true
     }
 
-    fn activate_with(&mut self, id: u32, token: Option<String>) {
+    fn activate_with(&mut self, id: u32, token: Activation) {
         let default = self
             .notes
             .iter()
@@ -314,15 +363,20 @@ impl Ui {
         }
     }
 
-    fn invoke_with(&mut self, id: u32, key: &str, token: Option<String>) {
-        let note = self.notes.iter().find(|n| n.id == id);
-        let resident = note.is_some_and(|n| n.resident);
+    fn click_token(&self) -> Activation {
+        self.handle
+            .clone()
+            .map_or(Activation::Token(None), Activation::Click)
+    }
+
+    fn invoke_with(&mut self, id: u32, key: &str, token: Activation) {
         if id == crate::welcome::ID {
-            match (&self.window, token) {
+            let window = self.window.clone();
+            token.resolve(move |token| match (window, token) {
                 (Some(w), Some(t)) => w.activate(t),
                 (Some(w), None) => w.open(),
                 (None, _) => {}
-            }
+            });
             self.dismiss(id);
             return;
         }
@@ -332,13 +386,24 @@ impl Ui {
             }
             return;
         }
-        if let Some(argv) = note.and_then(|n| n.command(key)) {
-            run(argv, token.as_deref());
-        }
-        let _ = self.out.send(Out::Action(id, key.to_owned(), token));
-        if !resident {
-            self.dismiss(id);
-        }
+        let Some(note) = self.notes.iter().find(|n| n.id == id) else {
+            return;
+        };
+        // A replacement may reuse this id before the token arrives. Take the action and
+        // retire a non-resident card at the click, then emit the signals in spec order.
+        let command = note.command(key).map(<[String]>::to_vec);
+        let closed = !note.resident && self.remove(id);
+        let key = key.to_owned();
+        let out = self.out.clone();
+        token.resolve(move |token| {
+            if let Some(argv) = command {
+                run(&argv, token.as_deref());
+            }
+            let _ = out.send(Out::Action(id, key, token));
+            if closed {
+                let _ = out.send(Out::Closed(id, Reason::Dismissed));
+            }
+        });
     }
 
     fn expire(&mut self, now: Instant) {
@@ -395,23 +460,11 @@ impl Cards for Ui {
     }
 
     fn invoke(&mut self, id: u32, key: &str) {
-        let desktop = self
-            .notes
-            .iter()
-            .find(|n| n.id == id)
-            .and_then(|n| n.desktop.as_deref());
-        let token = rune::press_activation_token(desktop);
-        self.invoke_with(id, key, token);
+        self.invoke_with(id, key, self.click_token());
     }
 
     fn activate(&mut self, id: u32) {
-        let desktop = self
-            .notes
-            .iter()
-            .find(|n| n.id == id)
-            .and_then(|n| n.desktop.as_deref());
-        let token = rune::press_activation_token(desktop);
-        self.activate_with(id, token);
+        self.activate_with(id, self.click_token());
     }
 
     /// Over the stack: pause every timer. Off it: resume where they were.

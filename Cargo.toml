@@ -8,9 +8,9 @@ homepage = "https://hokum.app"
 repository = "https://github.com/anomalyco/hokum"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune.git", rev = "49acd141a7839c30f9fed5b18499547b71c70887" }
-rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "49acd141a7839c30f9fed5b18499547b71c70887" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "49acd141a7839c30f9fed5b18499547b71c70887" }
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4", features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
 zbus = "5"
 pipewire = "0.10"
 async-channel = "2"
@@ -26,3 +26,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 [profile.release]
 codegen-units = 16
+
+# Rune's renderer and platform backends use these patched crates from the same revision.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+naga = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "d11d23d18739572b24ccd439147015b85f48bec4" }

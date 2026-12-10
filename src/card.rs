@@ -38,8 +38,7 @@ pub struct Note {
     pub commands: Vec<(String, Vec<String>)>,
     /// A glyph (Omarchy's `omarchy-glyph`) for the badge, in place of the app's letter.
     pub glyph: Option<String>,
-    /// The sender's `desktop-entry` (else the entry Hokum found for it), named when asking for
-    /// an activation token.
+    /// The sender's `desktop-entry` (else the entry Hokum found for it), available to scripts.
     pub desktop: Option<String>,
     /// The desktop entry Hokum found for the app (`crate::entries`): a web app's own, not its
     /// browser's.
