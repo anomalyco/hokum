@@ -201,6 +201,12 @@ fn run(open: bool, replace: bool, section: Option<settings::Section>) {
         cards::overlay(&config),
         cards::Ui::new(config.clone(), out_tx, timer_tx),
     );
+    let cards = overlay.clone();
+    app = app.on_displays(move |event, _| match event {
+        rune::DisplayEvent::Removed(_) => cards.update(|ui, _| ui.output_removed()),
+        rune::DisplayEvent::Added(_) => cards.update(|ui, _| ui.show_pending()),
+        rune::DisplayEvent::Changed(_) => {}
+    });
     let window = app.handle();
     let panel = app.overlay(panel::overlay(), panel::state(window.clone()));
     let wiring = modules::Wiring::new(window.clone(), panel, overlay.clone());

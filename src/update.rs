@@ -20,7 +20,7 @@ use rune::OverlayHandle;
 use serde::Deserialize;
 
 use crate::card::{Note, Timeout};
-use crate::cards::{Reason, Ui};
+use crate::cards::{Activation, Reason, Ui};
 use crate::icons::Source;
 
 /// Next to the welcome's id, far from the bus's.
@@ -422,7 +422,7 @@ pub fn closed(reason: Reason) {
 }
 
 /// The card's button or a click on it. True when the card should close.
-pub fn click(handle: Option<OverlayHandle<Ui>>, token: Option<String>) -> bool {
+pub fn click(handle: Option<OverlayHandle<Ui>>, token: Activation) -> bool {
     let (offer, sha) = {
         let s = state();
         match (&s.offer, s.busy) {
@@ -468,16 +468,18 @@ pub fn click(handle: Option<OverlayHandle<Ui>>, token: Option<String>) -> bool {
         }
         Install::Package { .. } if offer.command.is_some() => {
             let cmd = offer.command.clone().unwrap_or_default();
-            std::thread::spawn(move || {
-                if !copy(&cmd) {
-                    open(token);
-                }
+            token.resolve(move |token| {
+                std::thread::spawn(move || {
+                    if !copy(&cmd) {
+                        open(token);
+                    }
+                });
             });
             closed(Reason::Dismissed);
             true
         }
         _ => {
-            open(token);
+            token.resolve(open);
             closed(Reason::Dismissed);
             true
         }
